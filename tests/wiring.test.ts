@@ -701,3 +701,21 @@ test('the account\'s real mix: spend over its limit plus a $0.70 prepaid balance
   expect(parsed.left).toBe(0.7)
   expect(creditText(parsed)).toBe('$0.70')
 })
+
+test('context is measured against a custom compaction window, not the model window', async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  on('session.start', (_$, e) => ({ cwd: e.cwd }))
+  on('session.usage', (_$, e: any) => ({ value: {
+    startedAt: 0,
+    // 170k of a 1M model is 17% by the engine's figure; with autoCompactWindow 300k it is 57%.
+    context: {
+      tokens: 170_000, window: 1_000_000, percent: 17,
+      ...(e?.breakdown ? { breakdown: { categories: [], totalTokens: 170_000, maxTokens: 300_000, rawMaxTokens: 300_000, autocompactSource: 'settings', percentage: 57, gridRows: [], model: 'claude-opus-5-5', memoryFiles: [] } } : {}),
+    },
+    rateLimits: [{ kind: 'seven_day', percentUsed: 41, resetsAt: new Date(clock.now() + 50 * HOUR).toISOString() }],
+  } }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({ plugin: 'usage-bar', surface: 'desktop', component: 'AbovePrompt', props: props(160) })
+  expect(await has(ui, '57%')).toBe(true)
+  expect(await has(ui, '17%')).toBe(false)
+})

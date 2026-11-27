@@ -86,12 +86,22 @@ function pickCredit(limits: readonly SessionRateLimit[]): Credit | null {
   return { left: c.left as number, limit: finite(c.limit), currency: c.currency ?? 'USD' }
 }
 
-export function toUsage(limits: readonly SessionRateLimit[], context: SessionContextUsage): Usage {
+// Context fill as /context counts it: the tokens over the compaction window
+// (`limit`, a custom autoCompactWindow such as 300k) when one is known, not over
+// the model's whole window. The engine's own `percent` is over the model's
+// window, so a 1M model compacting at 300k read 17% when it was 57% full.
+export function contextPercent(context: SessionContextUsage | undefined, limit?: number | null): number | null {
+  const tokens = context?.tokens
+  if (Number.isFinite(tokens) && limit != null && limit > 0) return Math.round(((tokens as number) / limit) * 100)
+  return Number.isFinite(context?.percent) ? (context!.percent as number) : null
+}
+
+export function toUsage(limits: readonly SessionRateLimit[], context: SessionContextUsage, limit?: number | null): Usage {
   return {
     fiveHour: pickWindow(limits, 'five_hour'),
     weekly: pickWindow(limits, 'seven_day'),
     credit: pickCredit(limits),
-    context: Number.isFinite(context?.percent) ? (context.percent as number) : null,
+    context: contextPercent(context, limit),
   }
 }
 
@@ -329,7 +339,8 @@ const sameLimits = (a: readonly SessionRateLimit[], b: readonly SessionRateLimit
   JSON.stringify(a.map(l => [l.kind, l.percentUsed, l.resetsAt])) === JSON.stringify(b.map(l => [l.kind, l.percentUsed, l.resetsAt]))
 
 // What a chat shows, held in a box its hooks share.
-type Shown = { current: Reading; drawn?: readonly SessionRateLimit[] }
+// `limit` is the compaction window Context is measured against (compactWindow).
+type Shown = { current: Reading; drawn?: readonly SessionRateLimit[]; limit?: number | null }
 
 // Draws `limits`, keeping Context as it is; a no-op when that is what is on
 // screen already.
@@ -337,7 +348,7 @@ async function draw($: any, box: Shown, limits: readonly SessionRateLimit[], con
   if (context === undefined && box.drawn && sameLimits(limits, box.drawn)) return
   box.drawn = limits
   await update($, usage, (u: any) => {
-    const next = toUsage(limits, context ?? ({ window: 0 } as SessionContextUsage))
+    const next = toUsage(limits, context ?? ({ window: 0 } as SessionContextUsage), box.limit)
     return context === undefined ? { ...next, context: u?.context ?? null } : next
   })
 }
@@ -377,6 +388,18 @@ async function adopt($: any, box: Shown, limits: readonly SessionRateLimit[], at
   box.current = { at, limits, live }
   await draw($, box, limits)
   if (save) await saveReading($, { at, limits, live })
+}
+
+// The window /context measures against: the model's limit, or a smaller
+// compaction window set by settings (modelSettings.<model>.autoCompactWindow),
+// CLAUDE_CODE_AUTO_COMPACT_WINDOW, the account or an experiment. Only the
+// breakdown carries it; a `summary` one is estimated locally and sends nothing.
+// Read again at each measurement, so a /model or settings change follows.
+async function compactWindow($: any, box: Shown) {
+  try {
+    const b = (await $.session.usage({ breakdown: 'summary' })).context?.breakdown
+    if (Number.isFinite(b?.rawMaxTokens) && b.rawMaxTokens > 0) box.limit = b.rawMaxTokens
+  } catch { /* keep the window last read; none yet means the model's own */ }
 }
 
 // A reading of this chat's own: shown, and shared with the other chats.
@@ -601,6 +624,7 @@ export const register: Register = on => {
     const result = await next(e)
     const u = await $.session.usage()
     if (Number.isFinite(u.context?.window)) contextWindow = u.context.window
+    await compactWindow($, box)
     // This chat's own reading wins; until it has one, the newest one saved.
     const saved = await savedReading($)
     const own = u.rateLimits.length ? { at: await $.clock.now(), limits: foldLimits(saved.limits, u.rateLimits) } : saved
@@ -626,6 +650,7 @@ export const register: Register = on => {
   // Fires whenever the 5-hour/weekly windows or context fill move.
   on('session.measure', async ($, e, next) => {
     if (Number.isFinite(e.context?.window)) contextWindow = e.context.window
+    await compactWindow($, box)
     if (e.rateLimits.length) {
       const at = await $.clock.now()
       const limits = foldLimits(box.current.limits, e.rateLimits)
@@ -680,8 +705,9 @@ export const register: Register = on => {
         try {
           const live = (await $.session.usage()).context
           if (Number.isFinite(live?.window)) contextWindow = live.window
-          if (Number.isFinite(live?.percent)) {
-            await update($, usage, u => ({ fiveHour: u?.fiveHour ?? null, weekly: u?.weekly ?? null, credit: u?.credit ?? null, context: live.percent as number }))
+          const fill = contextPercent(live, box.limit)
+          if (fill != null) {
+            await update($, usage, u => ({ fiveHour: u?.fiveHour ?? null, weekly: u?.weekly ?? null, credit: u?.credit ?? null, context: fill }))
           }
         } catch { /* the end-of-response reading below still lands */ }
         // The limits this request was answered under, as early as they are known.
@@ -694,8 +720,9 @@ export const register: Register = on => {
     const input = result.usage
       ? (result.usage.input_tokens ?? 0) + (result.usage.cache_creation_input_tokens ?? 0) + (result.usage.cache_read_input_tokens ?? 0)
       : 0
-    if (input > 0 && contextWindow != null && contextWindow > 0) {
-      const percent = Math.round((input / contextWindow) * 100)
+    const against = box.limit ?? contextWindow
+    if (input > 0 && against != null && against > 0) {
+      const percent = Math.round((input / against) * 100)
       await update($, usage, u => ({ fiveHour: u?.fiveHour ?? null, weekly: u?.weekly ?? null, credit: u?.credit ?? null, context: percent }))
     }
     await ownReading($, box)
