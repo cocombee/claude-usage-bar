@@ -11,6 +11,8 @@ See your weekly usage, your 5-hour usage (or credit, on Max), response speed and
 
 On Max: **Weekly → Context → Token speed → Credit**
 
+On Max 5x ($100), which has a 5-hour window, the bar keeps the first row: **Weekly → 5-hour → Token speed → Context**, and under a day Weekly's countdown keeps its minutes (`1h 29m`, not `1h`).
+
 The design is adopted from [codex-usage-bar](https://github.com/cocombee/codex-usage-bar); the wiring is new and uses Claude's own plugin API, so nothing in the app is patched or re-signed.
 
 ## What it shows

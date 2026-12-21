@@ -17,7 +17,10 @@ const usage = atom({ plugin: 'usage-bar', key: 'usage' } as const, null)
 const speed = atom({ plugin: 'usage-bar', key: 'speed' } as const, null)
 const tick = atom({ plugin: 'usage-bar', key: 'tick' } as const, 0)
 // true on Max, false on other plans, null until the profile has been read.
+// Max 5x ($100) counts as false: it has a 5-hour window, so it keeps Pro's row.
 const plan = atom({ plugin: 'usage-bar', key: 'plan' } as const, null)
+// Max 5x only: Weekly's countdown keeps its minutes under a day ("1h 29m", not "1h").
+const weeklyMinutes = atom({ plugin: 'usage-bar', key: 'weeklyMinutes' } as const, false)
 
 // ---- pure presentation rules (same policy as the original metrics.mjs) ----
 
@@ -543,14 +546,21 @@ async function liveReading($: any, box: Shown, live: Live, gap = LIVE_EVERY - 5_
 export const PROFILE_URL = 'https://api.anthropic.com/api/oauth/profile'
 export const PLAN_EVERY = 6 * 3600_000
 const PLAN = 'plan'
-type Plan = { max: boolean; org: string | null; at: number }
+type Plan = { max: boolean; org: string | null; at: number; max5x?: boolean }
+
+// Max 5x ($100): its rate-limit tier is default_claude_max_5x. Unlike the bigger
+// Max it reports a 5-hour window, so it keeps Pro's row: Weekly → 5-hour →
+// Token speed → Context, with no Credit.
+export const isMax5x = (tier: unknown) => typeof tier === 'string' && /max_5x/.test(tier)
 
 // Whether the plan is Max, and the organization the prepaid balance is kept under.
-export function parseProfile(text: string): { max: boolean; org: string | null } | null {
+export function parseProfile(text: string): { max: boolean; org: string | null; max5x?: boolean } | null {
   const body = JSON.parse(text)
   const type = body?.organization?.organization_type
   const org = typeof body?.organization?.uuid === 'string' ? body.organization.uuid : null
-  if (body?.account?.has_claude_max === true || type === 'claude_max') return { max: true, org }
+  if (body?.account?.has_claude_max === true || type === 'claude_max') {
+    return isMax5x(body?.organization?.rate_limit_tier) ? { max: true, org, max5x: true } : { max: true, org }
+  }
   if (typeof body?.account?.has_claude_max === 'boolean' || typeof type === 'string') return { max: false, org }
   return null
 }
@@ -587,7 +597,10 @@ async function planReading($: any) {
   const now = await $.clock.now()
   try {
     const held: any = await $.store.get(PLAN)
-    if (held && typeof held.max === 'boolean' && 'org' in held && now - held.at < PLAN_EVERY) return await update($, plan, () => held.max)
+    if (held && typeof held.max === 'boolean' && 'org' in held && now - held.at < PLAN_EVERY) {
+      await update($, weeklyMinutes, () => held.max5x === true)
+      return await update($, plan, () => held.max && held.max5x !== true)
+    }
   } catch { /* read it anew */ }
   try {
     const auth = await $.session.authorize()
@@ -595,7 +608,8 @@ async function planReading($: any) {
     const res = await $.http.fetch(PROFILE_URL, { auth: auth.handle, headers: { 'content-type': 'application/json' } })
     const profile = res.ok ? parseProfile(res.text) : null
     if (profile == null) return
-    await update($, plan, () => profile.max)
+    await update($, weeklyMinutes, () => profile.max5x === true)
+    await update($, plan, () => profile.max && profile.max5x !== true)
     try { await $.store.set(PLAN, { ...profile, at: now } satisfies Plan) } catch { /* read again next chat */ }
   } catch { /* unknown: the bar goes by whether a 5-hour window is reported */ }
 }
@@ -784,7 +798,9 @@ export const register: Register = on => {
     const context = u?.context ?? null
     const speedValue = tps == null ? '—' : `~${tps}`
     const creditValue = credit ? creditText(credit) : '—'
-    const weeklyTexts = [percentText(weekly.remaining), resetText(weekly.resetsAt, now, false, false), resetText(weekly.resetsAt, now, true)]
+    // Max 5x: under a day, Weekly's countdown keeps its minutes, as 5-hour's does.
+    const weeklyMins = (await read($, weeklyMinutes)) === true && weekly.resetsAt != null && weekly.resetsAt - now < 86_400_000
+    const weeklyTexts = [percentText(weekly.remaining), resetText(weekly.resetsAt, now, false, weeklyMins), resetText(weekly.resetsAt, now, true)]
 
     // Context in slot 2 is measured as 5-hour's own texts, so the sizes step at
     // the same widths as they do with 5-hour there; only the last slot's length
@@ -799,7 +815,7 @@ export const register: Register = on => {
       value: percentText(w.remaining),
       reset: L.reset ? resetText(w.resetsAt, now, L.compactReset, withMinutes) : null,
     })
-    const wk = quotaParts('Weekly', 'Wk', weekly, false)
+    const wk = quotaParts('Weekly', 'Wk', weekly, weeklyMins)
     // Slot 2: 5-hour, or Context on Max (its meter fills with what is used).
     const fh = useCredit
       ? { label: L.quotaLabels ? (L.shortLabels ? 'Ctx' : 'Context') : '', value: percentText(context), reset: null as string | null }

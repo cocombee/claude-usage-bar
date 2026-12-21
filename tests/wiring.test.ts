@@ -517,10 +517,47 @@ test('Pro: the 5-hour reading stays, and another chat reuses the saved plan', as
   expect(profileReads).toBe(0)
 })
 
+const MAX5X = { account: { has_claude_max: true, has_claude_pro: false }, organization: { organization_type: 'claude_max', rate_limit_tier: 'default_claude_max_5x', uuid: 'org-1' } }
+
+test('Max 5x ($100): Pro\'s row — 5-hour and Context stay, no Credit — and Weekly keeps its minutes under a day', async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  const db = sharedStore(on)
+  const soon = new Date(clock.now() + 90 * 60_000).toISOString()
+  liveUsage(on, () => ({ five_hour: { utilization: 91, resets_at: soon }, seven_day: { utilization: 38, resets_at: soon }, extra_usage: credit }), [], MAX5X)
+  on('session.start', (_$, e) => ({ cwd: e.cwd }))
+  on('session.usage', () => ({ value: { startedAt: 0, context: { window: 200_000, percent: 32 }, rateLimits: [] } }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.advance(1)
+  const words = await shown(await $.ui.mount({ plugin: 'usage-bar', surface: 'desktop', component: 'AbovePrompt', props: props(160) }))
+  expect(exactly(words, 'Weekly')).toBe(1)
+  expect(exactly(words, '5-hour')).toBe(1)
+  expect(exactly(words, '9%')).toBe(1)
+  expect(exactly(words, 'Context')).toBe(1)
+  expect(exactly(words, 'Credit')).toBe(0)
+  expect(exactly(words, '1h 30m')).toBe(2)   // Weekly and 5-hour alike, not a bare "1h"
+  expect((db.plan as any).max5x).toBe(true)
+})
+
+test('Max 5x: a saved plan from another chat keeps Pro\'s row', async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  sharedStore(on, { plan: { max: true, max5x: true, org: 'org-1', at: 1_000_000 - HOUR } })
+  const soon = new Date(clock.now() + 2 * HOUR).toISOString()
+  liveUsage(on, () => ({ five_hour: { utilization: 40, resets_at: soon }, seven_day: { utilization: 10, resets_at: soon }, extra_usage: credit }), [], MAX5X)
+  on('session.start', (_$, e) => ({ cwd: e.cwd }))
+  on('session.usage', () => ({ value: { startedAt: 0, context: { window: 200_000 }, rateLimits: [] } }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.advance(1)
+  const words = await shown(await $.ui.mount({ plugin: 'usage-bar', surface: 'desktop', component: 'AbovePrompt', props: props(160) }))
+  expect(exactly(words, '5-hour')).toBe(1)
+  expect(exactly(words, 'Credit')).toBe(0)
+})
+
 test('the profile says Max, not Max, or nothing', () => {
   expect(parseProfile(JSON.stringify(MAX))?.max).toBe(true)
   expect(parseProfile(JSON.stringify({ organization: { organization_type: 'claude_max', uuid: 'org-1' } }))).toEqual({ max: true, org: 'org-1' })
   expect(parseProfile(JSON.stringify(PRO))?.max).toBe(false)
+  expect(parseProfile(JSON.stringify(MAX5X))).toEqual({ max: true, org: 'org-1', max5x: true })
+  expect(parseProfile(JSON.stringify({ organization: { organization_type: 'claude_max', rate_limit_tier: 'default_claude_max_20x' } }))?.max5x).toBeUndefined()
   expect(parseProfile('{}')).toBe(null)
 })
 

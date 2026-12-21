@@ -7,6 +7,6 @@ export type Usage = { fiveHour: Window | null; weekly: Window | null; credit: Cr
 
 declare module 'claude-code' {
   interface PluginState {
-    'usage-bar': { usage: Usage | null; speed: number | null; tick: number; plan: boolean | null }
+    'usage-bar': { usage: Usage | null; speed: number | null; tick: number; plan: boolean | null; weeklyMinutes: boolean }
   }
 }
