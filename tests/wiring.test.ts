@@ -1,7 +1,7 @@
 import { test, expect, mock } from 'claude-code/testing'
 
 import { shown, exactly, like } from './shown'
-import { repairStore, foldLimits, parseLive, parseProfile, creditText, prepaidUrl, LIVE_URL, PROFILE_URL } from '../hooks/register'
+import { repairStore, foldLimits, parseLive, parseProfile, creditText, prepaidUrl, LIVE_URL, PROFILE_URL, PLAN_EVERY } from '../hooks/register'
 
 // Wiring: every figure comes from the engine's own events, as a session raises them.
 
@@ -498,7 +498,7 @@ test('Max: credit replaces the 5-hour reading even while one is reported', async
 
 test('Pro: the 5-hour reading stays, and another chat reuses the saved plan', async ($, on) => {
   const clock = mock.clock(on, { now: 1_000_000 })
-  sharedStore(on, { plan: { max: false, org: null, at: 1_000_000 - HOUR } })
+  sharedStore(on, { plan: { max: false, org: null, at: 1_000_000 - 60_000 } })
   const soon = new Date(clock.now() + 2 * HOUR).toISOString()
   let profileReads = 0
   on('session.authorize', () => ({ value: { handle: 'h1', kind: 'bearer' } }))
@@ -755,4 +755,127 @@ test('context is measured against a custom compaction window, not the model wind
   const ui = await $.ui.mount({ plugin: 'usage-bar', surface: 'desktop', component: 'AbovePrompt', props: props(160) })
   expect(await has(ui, '57%')).toBe(true)
   expect(await has(ui, '17%')).toBe(false)
+})
+
+// Changing plan. `now` is what the account reports; the tests switch it midway.
+const MAX20X = { account: { has_claude_max: true, has_claude_pro: false }, organization: { organization_type: 'claude_max', rate_limit_tier: 'default_claude_max_20x', uuid: 'org-1' } }
+const row = async ($: any) => shown(await $.ui.mount({ plugin: 'usage-bar', surface: 'desktop', component: 'AbovePrompt', props: props(160) }))
+function account(on: any, now: { profile: unknown; usage: unknown; usageStatus?: number }) {
+  const reads = { profile: 0, usage: 0 }
+  on('session.authorize', () => ({ value: { handle: 'h1', kind: 'bearer' } }))
+  on('http.fetch', (_$: any, e: any) => {
+    const isProfile = e.url === PROFILE_URL
+    if (isProfile) reads.profile++
+    else if (e.url === LIVE_URL) reads.usage++
+    else return { value: { status: 404, ok: false, headers: {}, text: '' } }
+    const status = isProfile ? (now.profile ? 200 : 500) : now.usageStatus ?? 200
+    return { value: { status, ok: status === 200, headers: {}, text: JSON.stringify(isProfile ? now.profile : now.usage) } }
+  })
+  on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
+  on('session.usage', () => ({ value: { startedAt: 0, context: { window: 200_000, percent: 32 }, rateLimits: [] } }))
+  return reads
+}
+const open = ($: any) => $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+
+test('upgrade Max 5x to 20x: an open chat changes its row within about a minute', async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  sharedStore(on)
+  const soon = new Date(clock.now() + 4 * HOUR).toISOString()
+  const now: any = { profile: MAX5X, usage: { five_hour: { utilization: 40, resets_at: soon }, seven_day: { utilization: 80, resets_at: soon }, extra_usage: credit } }
+  account(on, now)
+  await open($)
+  await clock.advance(1)
+  expect(exactly(await row($), '5-hour')).toBe(1)
+  now.profile = MAX20X
+  now.usage = { five_hour: null, seven_day: { utilization: 20, resets_at: soon }, extra_usage: credit }
+  await clock.advance(76_000)
+  const words = await row($)
+  expect(exactly(words, 'Credit')).toBe(1)
+  expect(exactly(words, '5-hour')).toBe(0)
+  expect(exactly(words, '80%')).toBe(1)     // 20% used on the bigger plan
+})
+
+test('downgrade Max 20x to Pro: the 5-hour reading comes back and Credit goes', async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  sharedStore(on)
+  const soon = new Date(clock.now() + 4 * HOUR).toISOString()
+  const now: any = { profile: MAX20X, usage: { five_hour: null, seven_day: { utilization: 5, resets_at: soon }, extra_usage: credit } }
+  account(on, now)
+  await open($)
+  await clock.advance(1)
+  expect(exactly(await row($), 'Credit')).toBe(1)
+  now.profile = PRO
+  now.usage = { five_hour: { utilization: 30, resets_at: soon }, seven_day: { utilization: 90, resets_at: soon } }
+  await clock.advance(76_000)
+  const words = await row($)
+  expect(exactly(words, '5-hour')).toBe(1)
+  expect(exactly(words, 'Credit')).toBe(0)
+  expect(exactly(words, '70%')).toBe(1)
+  expect(exactly(words, '10%')).toBe(1)
+})
+
+test('a plan change the usage figures do not show is still seen within minutes', async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  sharedStore(on)
+  const soon = new Date(clock.now() + 4 * HOUR).toISOString()
+  const now: any = { profile: PRO, usage: { five_hour: { utilization: 0, resets_at: soon }, seven_day: { utilization: 0, resets_at: soon }, extra_usage: credit } }
+  account(on, now)
+  await open($)
+  await clock.advance(1)
+  now.profile = MAX20X
+  await clock.advance(PLAN_EVERY + 16_000)
+  expect(exactly(await row($), 'Credit')).toBe(1)
+})
+
+test('a new chat does not trust an hours-old saved plan', async ($, on) => {
+  const clock = mock.clock(on, { now: 100 * HOUR })
+  sharedStore(on, { plan: { max: true, max5x: true, org: 'org-1', at: 97 * HOUR } })
+  const soon = new Date(clock.now() + 4 * HOUR).toISOString()
+  account(on, { profile: MAX20X, usage: { five_hour: null, seven_day: { utilization: 0, resets_at: soon }, extra_usage: credit } })
+  await open($)
+  await clock.advance(1)
+  expect(exactly(await row($), 'Credit')).toBe(1)
+})
+
+test('a plan change another chat read shows here on the next sync', async ($, on) => {
+  const clock = mock.clock(on, { now: 100 * HOUR })
+  const db = sharedStore(on, { plan: { max: false, org: 'org-1', at: 100 * HOUR - 1000 } })
+  const soon = new Date(clock.now() + 4 * HOUR).toISOString()
+  const reads = account(on, { profile: PRO, usage: { seven_day: { utilization: 0, resets_at: soon }, extra_usage: credit } })
+  await open($)
+  await clock.advance(1)
+  expect(exactly(await row($), 'Credit')).toBe(0)
+  db.plan = { max: true, org: 'org-1', at: clock.now() + 1, changedAt: clock.now() + 1 }
+  await clock.advance(6_000)
+  expect(exactly(await row($), 'Credit')).toBe(1)
+  expect(reads.profile).toBe(0)
+})
+
+test('after an upgrade a reply\'s lower figure is taken even while the panel cannot be read', async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  sharedStore(on)
+  const soon = new Date(clock.now() + 4 * HOUR).toISOString()
+  const now: any = { profile: MAX5X, usage: { seven_day: { utilization: 90, resets_at: soon } } }
+  account(on, now)
+  on('session.measure', (_$, e) => ({ changed: e.changed }))
+  await open($)
+  await clock.advance(1)
+  now.profile = MAX20X; now.usageStatus = 429
+  await clock.advance(PLAN_EVERY + 16_000)
+  const reply = (percentUsed: number) => $.session.measure({ context: { window: 200_000 }, changed: ['rateLimits'], rateLimits: [{ kind: 'seven_day', percentUsed, resetsAt: soon }] })
+  await reply(23)
+  expect(exactly(await row($), '77%')).toBe(1)
+  await reply(22)                            // same plan again: usage only grows
+  expect(exactly(await row($), '77%')).toBe(1)
+})
+
+test('an unreadable profile keeps the row and is not asked again at once', async ($, on) => {
+  const clock = mock.clock(on, { now: 100 * HOUR })
+  sharedStore(on, { plan: { max: true, org: 'org-1', at: 90 * HOUR } })
+  const soon = new Date(clock.now() + 4 * HOUR).toISOString()
+  const reads = account(on, { profile: null, usage: { seven_day: { utilization: 0, resets_at: soon }, extra_usage: credit } })
+  await open($)
+  await clock.advance(2 * 60_000)
+  expect(exactly(await row($), 'Credit')).toBe(1)
+  expect(reads.profile).toBe(1)
 })

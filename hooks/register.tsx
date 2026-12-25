@@ -343,7 +343,9 @@ const sameLimits = (a: readonly SessionRateLimit[], b: readonly SessionRateLimit
 
 // What a chat shows, held in a box its hooks share.
 // `limit` is the compaction window Context is measured against (compactWindow).
-type Shown = { current: Reading; drawn?: readonly SessionRateLimit[]; limit?: number | null }
+type Shown = { current: Reading; drawn?: readonly SessionRateLimit[]; limit?: number | null
+  // The saved plan this chat last applied, and when the account last changed plan.
+  planAt?: number; planChangedAt?: number }
 
 // Draws `limits`, keeping Context as it is; a no-op when that is what is on
 // screen already.
@@ -382,12 +384,18 @@ export function foldLimits(held: readonly SessionRateLimit[], incoming: readonly
   }))
 }
 
+// What a reply's headers are folded into. Usage never falls within a window on
+// one plan, but a new plan has new limits: 80% of Max 5x is far less of 20x. A
+// figure read before the plan changed is no floor for one read after it.
+const foldInto = (box: Shown, incoming: readonly SessionRateLimit[]) =>
+  box.current.at < (box.planChangedAt ?? 0) ? keepCredit(box.current.limits, incoming) : foldLimits(box.current.limits, incoming)
+
 // Shows `limits` (keeping Context as it is) and, for a reading of this chat's
 // own, saves it for the others. A live reading (the usage panel's own figure)
 // replaces what is held; any other is folded into it.
 async function adopt($: any, box: Shown, limits: readonly SessionRateLimit[], at: number, save: boolean, live = false) {
   if (!limits.length) return
-  limits = live ? keepCredit(box.current.limits, limits) : foldLimits(box.current.limits, limits)
+  limits = live ? keepCredit(box.current.limits, limits) : foldInto(box, limits)
   box.current = { at, limits, live }
   await draw($, box, limits)
   if (save) await saveReading($, { at, limits, live })
@@ -504,18 +512,28 @@ export function parseLive(text: string, now = Date.now(), extra: readonly Part[]
 
 type Live = { busy: boolean; waitUntil: number }
 
-// Reads it unless any chat did within `gap`.
-async function liveReading($: any, box: Shown, live: Live, gap = LIVE_EVERY - 5_000) {
-  if (live.busy) return
+// Whether two panel readings in a row look like two plans: the 5-hour window came
+// or went, or a figure fell within its window, which use alone never does. Only a
+// hint to read the plan at once; an early reset costs one extra read.
+export function plansDiffer(before: readonly SessionRateLimit[], after: readonly SessionRateLimit[]) {
+  if (!before.length || !after.length) return false
+  const hasFive = (l: readonly SessionRateLimit[]) => l.some(x => x.kind === 'five_hour')
+  return hasFive(before) !== hasFive(after)
+    || after.some(a => a.kind !== CREDIT && before.some(b => sameWindow(a, b) && b.percentUsed - a.percentUsed >= 1))
+}
+
+// Reads it unless any chat did within `gap`. True when it hints at a new plan.
+async function liveReading($: any, box: Shown, live: Live, gap = LIVE_EVERY - 5_000): Promise<boolean> {
+  if (live.busy) return false
   const now = await $.clock.now()
-  if (now < live.waitUntil) return
+  if (now < live.waitUntil) return false
   live.busy = true
   try {
     let last = 0
     try { last = Number(await $.store.get(LIVE_AT)) || 0 } catch { /* read anyway */ }
-    if (now - last < gap) return
+    if (now - last < gap) return false
     const auth = await $.session.authorize()
-    if (!auth?.handle) { live.waitUntil = now + LIVE_BACKOFF; return }
+    if (!auth?.handle) { live.waitUntil = now + LIVE_BACKOFF; return false }
     try { await $.store.set(LIVE_AT, now) } catch { /* only costs a second read */ }
     const res = await $.http.fetch(LIVE_URL, {
       auth: auth.handle,
@@ -523,6 +541,8 @@ async function liveReading($: any, box: Shown, live: Live, gap = LIVE_EVERY - 5_
     })
     const prepaid = res.ok ? await prepaidReading($, auth.handle, now) : null
     const limits = res.ok ? parseLive(res.text, now, prepaid ? [prepaid] : []) : []
+    let before: readonly SessionRateLimit[] = []
+    try { before = ((await $.store.get(LIVE_ANSWER)) as any)?.parsed ?? [] } catch { /* nothing to compare with */ }
     // The panel's last answer, as read: its status and the parts the bar uses,
     // kept beside the readings so a figure that looks wrong can be traced.
     try {
@@ -530,11 +550,13 @@ async function liveReading($: any, box: Shown, live: Live, gap = LIVE_EVERY - 5_
       await $.store.set(LIVE_ANSWER, { at: now, status: res.status, parsed: limits,
         body: body && Object.fromEntries(Object.entries(body).filter(([k, v]) => v != null && k !== 'seven_day_breakdown')) })
     } catch { /* only the trace is lost */ }
-    if (!limits.length) { live.waitUntil = now + LIVE_BACKOFF; return }
+    if (!limits.length) { live.waitUntil = now + LIVE_BACKOFF; return false }
     await adopt($, box, limits, await $.clock.now(), true, true)
+    return plansDiffer(before, limits)
   } catch (err) {
     live.waitUntil = now + LIVE_BACKOFF // the headers' reading stands meanwhile
     try { await $.store.set(LIVE_ANSWER, { at: now, error: String((err as any)?.message ?? err).slice(0, 200) }) } catch { /* see above */ }
+    return false
   } finally {
     live.busy = false
   }
@@ -542,11 +564,17 @@ async function liveReading($: any, box: Shown, live: Live, gap = LIVE_EVERY - 5_
 
 // ---- the plan: Max uses extra-usage credit where other plans have a 5-hour window ----
 // Read from the account profile the app itself reads, with the same handle, and
-// shared through the store; re-read every few hours in case the plan changes.
+// shared through the store. People change plan while chats are open, so it is
+// read again every few minutes (by one chat for all), and at once when the usage
+// figures look like another plan's; every chat takes it up on its sync tick.
 export const PROFILE_URL = 'https://api.anthropic.com/api/oauth/profile'
-export const PLAN_EVERY = 6 * 3600_000
+export const PLAN_EVERY = 5 * 60_000
 const PLAN = 'plan'
-type Plan = { max: boolean; org: string | null; at: number; max5x?: boolean }
+// When any chat last asked for it, so several open chats don't ask together.
+const PLAN_ASKED = 'planAskedAt'
+// `tier` is the plan as the server names it; `changedAt`, when a read first found
+// it different from the one before.
+type Plan = { max: boolean; org: string | null; at: number; max5x?: boolean; tier?: string; changedAt?: number }
 
 // Max 5x ($100): its rate-limit tier is default_claude_max_5x. Unlike the bigger
 // Max it reports a 5-hour window, so it keeps Pro's row: Weekly → 5-hour →
@@ -593,25 +621,70 @@ async function prepaidReading($: any, handle: string, now: number): Promise<Part
   return part
 }
 
-async function planReading($: any) {
-  const now = await $.clock.now()
+const planTier = (text: string) => {
+  const o = JSON.parse(text)?.organization
+  return `${o?.organization_type ?? ''}/${o?.rate_limit_tier ?? ''}`
+}
+
+async function savedPlan($: any): Promise<Plan | null> {
   try {
     const held: any = await $.store.get(PLAN)
-    if (held && typeof held.max === 'boolean' && 'org' in held && now - held.at < PLAN_EVERY) {
-      await update($, weeklyMinutes, () => held.max5x === true)
-      return await update($, plan, () => held.max && held.max5x !== true)
-    }
-  } catch { /* read it anew */ }
+    return held && typeof held.max === 'boolean' && 'org' in held && Number.isFinite(held.at) ? held : null
+  } catch { return null }
+}
+
+// Draws the row of `p`; a no-op when this chat shows it already.
+async function applyPlan($: any, box: Shown, p: Plan | null) {
+  if (!p || p.at === box.planAt) return
+  box.planAt = p.at
+  box.planChangedAt = p.changedAt
+  await update($, weeklyMinutes, () => p.max5x === true)
+  await update($, plan, () => p.max && p.max5x !== true)
+}
+
+// Reads the plan when the saved one is due, or at once with `force`. True when it
+// is not the plan saved before. Until a read succeeds the saved one stands.
+async function planReading($: any, box: Shown, asking: Live, force = false): Promise<boolean> {
+  if (asking.busy) return false
+  asking.busy = true
   try {
+    const now = await $.clock.now()
+    const held = await savedPlan($)
+    await applyPlan($, box, held)
+    if (now < asking.waitUntil || (!force && held && now - held.at < PLAN_EVERY)) return false
+    let asked = 0
+    try { asked = Number(await $.store.get(PLAN_ASKED)) || 0 } catch { /* ask anyway */ }
+    if (!force && now - asked < 10_000) return false
+    asking.waitUntil = now + LIVE_BACKOFF // lifted below when the read succeeds
     const auth = await $.session.authorize()
-    if (!auth?.handle) return
+    if (!auth?.handle) return false
+    try { await $.store.set(PLAN_ASKED, now) } catch { /* only costs a second read */ }
     const res = await $.http.fetch(PROFILE_URL, { auth: auth.handle, headers: { 'content-type': 'application/json' } })
     const profile = res.ok ? parseProfile(res.text) : null
-    if (profile == null) return
-    await update($, weeklyMinutes, () => profile.max5x === true)
-    await update($, plan, () => profile.max && profile.max5x !== true)
-    try { await $.store.set(PLAN, { ...profile, at: now } satisfies Plan) } catch { /* read again next chat */ }
-  } catch { /* unknown: the bar goes by whether a 5-hour window is reported */ }
+    if (profile == null) return false
+    asking.waitUntil = 0
+    const tier = planTier(res.text)
+    // A plan saved by an earlier version has no tier: go by the row it draws.
+    const changed = held != null && (held.max !== profile.max || (held.max5x === true) !== (profile.max5x === true)
+      || (held.tier != null && held.tier !== tier))
+    const next: Plan = { ...profile, tier, at: now, ...(changed ? { changedAt: now } : held?.changedAt ? { changedAt: held.changedAt } : {}) }
+    await applyPlan($, box, next)
+    try { await $.store.set(PLAN, next) } catch { /* read again next time */ }
+    return changed
+  } catch {
+    return false // unknown: the bar goes by whether a 5-hour window is reported
+  } finally {
+    asking.busy = false
+  }
+}
+
+// The plan, then the usage figures: a new plan's are read at once, not at the
+// next minute; and figures that look like a new plan's have the plan read again.
+// The plan goes first as it names the organization the prepaid balance is under.
+async function refresh($: any, box: Shown, live: Live, asking: Live) {
+  const changed = await planReading($, box, asking)
+  const hint = await liveReading($, box, live, changed ? 0 : undefined)
+  if (hint && !changed) await planReading($, box, asking, true)
 }
 
 export const register: Register = on => {
@@ -628,6 +701,7 @@ export const register: Register = on => {
   // next reply.
   const box: Shown = { current: { at: 0, limits: [] } }
   const live: Live = { busy: false, waitUntil: 0 }
+  const asking: Live = { busy: false, waitUntil: 0 }
 
   // The 5-hour and weekly limits arrive with the API's reply to a request, so a
   // new chat has none until its first message and the bar sat at "—" till then.
@@ -648,14 +722,13 @@ export const register: Register = on => {
     // Pick up a newer reading another chat saved, within a few seconds: a read
     // of one small file, and a redraw only when the figures moved.
     $.clock.every(SYNC_EVERY, () => void (async () => {
+      await applyPlan($, box, await savedPlan($))
       const latest = await savedReading($)
       if (latest.at > box.current.at) await adopt($, box, latest.limits, latest.at, false, latest.live)
     })())
     // The usage panel's own figure, now and then once a minute among all chats.
-    // The plan first: it names the organization the prepaid balance is under.
-    void planReading($).then(() => liveReading($, box, live))
-    $.clock.every(15_000, () => void liveReading($, box, live))
-    $.clock.every(PLAN_EVERY, () => void planReading($))
+    void refresh($, box, live, asking)
+    $.clock.every(15_000, () => void refresh($, box, live, asking))
     // Keep reset countdowns moving between API responses.
     $.clock.every(30_000, () => void update($, tick, t => t + 1))
     return result
@@ -667,7 +740,7 @@ export const register: Register = on => {
     await compactWindow($, box)
     if (e.rateLimits.length) {
       const at = await $.clock.now()
-      const limits = foldLimits(box.current.limits, e.rateLimits)
+      const limits = foldInto(box, e.rateLimits)
       box.current = { at, limits }
       await draw($, box, limits, e.context)
       await saveReading($, box.current)
@@ -756,7 +829,9 @@ export const register: Register = on => {
   on('turn.complete', async ($, e, next) => {
     const result = await next(e)
     // What the turn just used, as the panel counts it.
-    if ((e as { agentId?: string }).agentId === undefined) void liveReading($, box, live, 10_000)
+    if ((e as { agentId?: string }).agentId === undefined) {
+      void liveReading($, box, live, 10_000).then(hint => { if (hint) return planReading($, box, asking, true) })
+    }
     if (e.turnId === activeTurn) {
       activeTurn = null
       samples = []

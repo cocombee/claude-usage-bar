@@ -51,6 +51,8 @@ any of them; in a terminal that is a single line. Tracks and their figures turn 
 
 A size is used from its breakpoint up to the next bigger size's, and only where its content fits with the bar's padding. On the desktop, M and below draw each quota as a small ring; the terminal draws tracks at every size. Usage limits appear on Claude subscription plans; elsewhere those readings show `—`.
 
+When you upgrade or downgrade, open chats change over by themselves: usually within about a minute, and within about five when the usage figures alone don't show the change. No restart is needed.
+
 ## Install
 
 Install it as a plugin for your user, so **every chat** gets it — in the terminal, the
